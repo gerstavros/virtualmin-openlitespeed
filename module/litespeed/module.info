@@ -1,0 +1,9 @@
+name=OpenLiteSpeed
+desc=OpenLiteSpeed Webserver
+longdesc=Status and control of the OpenLiteSpeed service and the Apache bridge on this system.
+category=servers
+os_support=*-linux
+version=0.2.0
+depends=virtual-server/8.0.0
+readonly=0
+syslog=1

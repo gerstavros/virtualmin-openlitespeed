@@ -1,0 +1,731 @@
+OpenLiteSpeed bridge — known gaps / backlog
+=============================================
+Ζωντανό αρχείο εκκρεμοτήτων για κάλυψη Apache↔OLS. Βλέπε
+lib/Virtualmin/OLSBridge/DirectiveMap.pm για το "τι υλοποιείται σήμερα".
+Αυτό εδώ είναι το "τι μένει" + υλικό/ευρήματα για την ολοκλήρωση του project.
+
+=====================================================================
+2026-09-14 ΕΝΗΜΕΡΩΣΗ -- shared2.socialme.gr (10.0.0.13) πλάνο, Μέρος Α
+ολοκληρώθηκε: πλήρες audit των 43 WordPress sites στο 10.0.0.4
+(shared.socialme.gr), 12 νέα directive patterns βρέθηκαν και
+υλοποιήθηκαν στο Parser.pm/Generator.pm/DirectiveMap.pm (βλ.
+DirectiveMap.pm για την πλήρη λίστα -- AliasMatch suspended-domain state,
+plain Redirect, RedirectMatch status-only form, <Files> unconditional
+deny, LimitRequestBody, SetEnvIfNoCase+Limit bot-blocking/"5G blacklist",
+και μια σειρά νέων "known inert" caching-boilerplate patterns).
+Επαληθεύτηκε end-to-end (Parser+Generator+translate.pl --dry-run) πάνω
+σε 4 πραγματικά, διαφορετικά αρχεία από το 10.0.0.4 (fishtavernasouli
+suspended, nickystephans suspended+Redirect+vhost-rewrite, kdapagioustefa
+πλήρες "5G blacklist"+deny-files+LimitRequestBody σε 265 rules,
+thewod.gr Wordfence/dormant-php_value) -- όλα καθαρά (0 unrecognized)
+μετά από 2 πραγματικά bugs που βρέθηκαν στην πορεία και διορθώθηκαν:
+(1) `<limit>`/`</limit>` case-sensitivity (το "5G blacklist" plugin
+γράφει πεζά), (2) RedirectMatch handling υπήρχε μόνο στον vhost parser,
+όχι στον htaccess parser. Επίσης διορθώθηκε ΕΝΑ ακόμα pre-existing bug
+που δεν σχετίζεται με τα νέα patterns: `SuexecUserGroup` στο 10.0.0.4
+χρησιμοποιεί εισαγωγικά (`"#1039" "#1037"`) που ο παλιός regex δεν
+έπιανε. Και: το `translate.pl` πλέον ανέχεται ΛΕΙΠΟΝ .htaccess (ένα
+suspended domain's docroot μπορεί να μην έχει κανένα -- confirmed real
+case) αντί να αποτυγχάνει.
+Bonus ευρήματα ΕΚΤΟΣ εγκεκριμένου scope, καταγεγραμμένα αλλά ΟΧΙ
+υλοποιημένα (δες σχόλιο στο τέλος του DirectiveMap.pm): multi-line
+directive continuation (trailing "\"), WP Rocket-specific CORS/cache
+headers μέσα σε FilesMatch (μόνο στο thewod.gr, όχι recurring pattern
+στο audit).
+ΣΗΜΕΙΩΣΗ σχεδιασμού: μηδενική πραγματική μεταφορά domain έγινε σε αυτό
+το πέρασμα (ρητά εκτός scope, απόφαση χρήστη) -- η δοκιμή έγινε ΜΟΝΟ με
+--dry-run πάνω σε αντίγραφα, ΠΟΤΕ δεν γράφτηκε τίποτα στο 10.0.0.4 ή στο
+10.0.0.13.
+=====================================================================
+
+=====================================================================
+2026-09-14 ΕΝΗΜΕΡΩΣΗ #2 -- shared2.socialme.gr (10.0.0.13) πλάνο, Μέρος
+Β+Γ ολοκληρώθηκαν: γνήσια multi-domain αρχιτεκτονική (shared listeners
++ πολλαπλά SNI map entries) υλοποιήθηκε στο install.sh, επαληθεύτηκε με
+συνθετικό test1.local/test2.local (αυτο-υπογεγραμμένα certs, dummy
+php-fpm sockets), και το bootstrap του 10.0.0.13 (OLS+bridge, χωρίς
+domain) ολοκληρώθηκε.
+
+BUG #24 (βρέθηκε+διορθώθηκε): `add_map_to_listener()` στο install.sh
+είχε λάθος dedup-check -- έκανε `grep` για τη γραμμή
+`map <vh_name> <domain>` σε ΟΛΟ το httpd_config.conf, όχι scoped στο
+συγκεκριμένο listener block. Αποτέλεσμα: όταν το test2 προστέθηκε πρώτα
+στο SharedHTTP (πέτυχε -- η γραμμή δεν υπήρχε πουθενά ακόμα), η ΙΔΙΑ
+`map test2 test2.local` γραμμή υπήρχε πλέον στο αρχείο (μέσα στο
+SharedHTTP block) -- οπότε όταν μετά κλήθηκε η ίδια function για το
+SharedHTTPS, ο whole-file dedup grep έβρισκε "match" (λάθος block!) και
+έκανε σιωπηλά `return 0` χωρίς ποτέ να τρέξει το awk insert. Consistent
+bug σε 3 διαδοχικά τρεξίματα (το log έδειχνε "already exists -- adding"
+και για τα δύο listeners, αλλά μόνο το HTTP όντως ενημερωνόταν).
+Fix: το dedup check μπήκε ΜΕΣΑ στο ίδιο awk pass (state `already`,
+scoped στο `in_block`), όχι ξεχωριστό whole-file grep πριν το awk.
+Επαληθεύτηκε: SharedHTTPS πλέον σωστά παίρνει `map test2 test2.local`
+δίπλα στο `map test1 test1.local`, idempotent σε επαναλαμβανόμενα
+τρεξίματα (4ο τρέξιμο δεν διπλασιάζει καμία γραμμή).
+
+Επαλήθευση multi-domain σερβιρίσματος (SNI, ports 18080/18443 --
+πριν το πραγματικό cutover σε 80/443):
+- HTTP: test1.local και test2.local επιστρέφουν σωστό, διαφορετικό
+  περιεχόμενο ο καθένας μέσω Host-header/SNI routing στον ΙΔΙΟ
+  SharedHTTP listener.
+- HTTPS: ίδιο αποτέλεσμα, ΚΑΙ επιβεβαιώθηκε σωστή επιλογή cert ανά
+  domain μέσω SNI (`openssl s_client -servername test1.local` ->
+  CN=test1.local, `-servername test2.local` -> CN=test2.local) --
+  το per-vhost `vhssl` block (ήδη παραγόταν από το translate.pl) κάνει
+  σωστά override του listener-level fallback cert.
+- `ols-config-test.sh`: exit 0, μόνο benign uid/gid warnings για τα
+  συνθετικά test dirs (owned by root, όχι πραγματικό Virtualmin user --
+  αναμενόμενο, δεν θα εμφανιστεί σε πραγματικά domains).
+
+Bootstrap 10.0.0.13 (Μέρος Γ) επιβεβαιώσεις:
+- `ols-reconcile.timer`: enabled+active εξ αρχής (πριν μπει κανένα
+  domain), journalctl δείχνει καθαρά no-op τρεξίματα κάθε λεπτό (καμία
+  ενέργεια χωρίς armed failover/apache2 να τρέχει) -- ακριβώς το
+  σχεδιασμένο "αβλαβές μέχρι το πρώτο πραγματικό domain" behavior.
+- `ols-healthcheck.timer`: ΣΚΟΠΙΜΑ disabled/inactive (ίδιο σκεπτικό με
+  το ήδη τεκμηριωμένο `arm-failover.sh` deferral -- ενεργοποιείται
+  χειροκίνητα μόνο ΜΕΤΑ το πρώτο πραγματικό cutover, βλ. install.sh's
+  "Next steps" output βήμα 6). ΔΕΝ είναι bug, είναι by design -- μην
+  ξαναδιερευνηθεί ως πρόβλημα σε επόμενο πέρασμα.
+- `arm-failover.sh`: όπως σχεδιάστηκε, ΔΕΝ έτρεξε ακόμα (κανένα
+  πραγματικό domain/cutover να προστατευτεί).
+- Imunify360: επιβεβαιώθηκε ότι δεν είναι εγκατεστημένο σε αυτό το VPS
+  -- καμία ενέργεια.
+
+ΣΗΜΕΙΩΣΗ σχεδιασμού: τα test1.local/test2.local ήταν καθαρά συνθετικά
+(dummy domains, dummy php-fpm sockets, ΠΟΤΕ δεν σερβίρισαν πραγματική
+κίνηση) και αφαιρέθηκαν μετά την επαλήθευση. Καμία πραγματική μεταφορά
+domain δεν έγινε σε αυτό το πέρασμα (παραμένει εκτός scope, όπως στο
+ΕΝΗΜΕΡΩΣΗ #1). Το 10.0.0.13 είναι τώρα έτοιμο (OLS+bridge εγκατεστημένα,
+multi-domain-aware, Μέρος Α directive coverage ενσωματωμένο) να δεχτεί
+το πρώτο πραγματικό domain σε επόμενο, ξεχωριστό βήμα.
+=====================================================================
+
+=====================================================================
+PHASE 2 KICKOFF NOTES (γράφτηκε 2026-08-21, στο τέλος του Phase 1 pilot)
+=====================================================================
+Στόχος Phase 2: πραγματικό Virtualmin Perl webserver module
+(`virtualmin-openlitespeed` + `virtualmin-openlitespeed-ssl`, δίδυμο
+σαν το επίσημο virtualmin-nginx/-ssl) ώστε το OLS να γίνει native
+επιλογή μέσα στο ίδιο το Virtualmin UI, αντί για το εξωτερικό
+bridge/cron-sync εργαλείο του Phase 1.
+
+--- Πού βρίσκονται τα πράγματα ---
+- **Αυτό το αρχείο + όλος ο Phase 1 κώδικας**: `/root/ols-bridge/` σε
+  αυτό το orchestrator host (μόνιμο) -- ίδιο περιεχόμενο και στο
+  `/opt/ols-bridge/` πάνω στο ίδιο το bhome.shop VPS (10.0.0.16).
+- **Το αρχικό plan file** (έρευνα για virtualmin-nginx hook API,
+  OpenLiteSpeed vs Apache αρχιτεκτονική, γιατί επιλέχθηκε το
+  "bridge/translator" σχήμα): `/root/.claude/plans/glittery-spinning-gizmo.md`
+  σε αυτό το host -- ΔΙΑΒΑΣΕ ΤΟ ΠΡΩΤΟ σε νέα συνεδρία, έχει το context
+  του γιατί αποφασίστηκαν τα βασικά αρχιτεκτονικά σχήματα.
+- **Πηγαίος κώδικας του virtualmin-nginx** (πρότυπο για το hook API):
+  https://github.com/virtualmin/virtualmin-nginx και
+  https://github.com/virtualmin/virtualmin-nginx-ssl -- ΔΕΝ έχει
+  αντιγραφεί τοπικά πουθενά, θα χρειαστεί να ξαναδιαβαστεί.
+
+--- Τρέχουσα κατάσταση deployment (2026-08-21, τέλος Phase 1) ---
+- **10.0.0.15 (ergastiri.gr)**: ΠΛΗΡΩΣ ΚΑΘΑΡΙΣΜΕΝΟ, επέστρεψε σε
+  100% Apache (pristine, όπως πριν αρχίσουμε). Το πακέτο `openlitespeed`
+  παραμένει εγκατεστημένο (apt) αλλά αδρανές -- μόνο το default
+  "Example" vhost, καμία δική μας ρύθμιση/systemd unit/script.
+  Webmin apache monitor `nosched=0` (κανονικό, ξανασηκώνει τον Apache
+  όπως πάντα). ΚΑΝΕΝΑ ίχνος του bridge -- αν χρειαστεί ξανά, θα πρέπει
+  να ξαναγίνει install από την αρχή.
+- **10.0.0.16 (bhome.shop, WooCommerce site)**: ΕΝΕΡΓΟ σε OLS, πλήρες
+  bridge tooling εγκατεστημένο και ενεργό (`/opt/ols-bridge/`,
+  ols-sync@bhome.service, ols-healthcheck.timer, ols-reconcile.timer,
+  όλα ενεργά). LSCache ενεργό (WP plugin + server module). Webmin apache
+  monitor `nosched=1` (custom, εμείς το αλλάξαμε). `collect_restart=1`
+  ΠΑΡΑΜΕΝΕΙ ενεργό (Virtualmin default) -- το `ols-reconcile.timer`
+  διορθώνει αυτόματα τη σύγκρουση κάθε ~60s. Persistent journald
+  logging ενεργοποιήθηκε.
+- **10.0.0.4 (shared.socialme.gr, 30+ WordPress + OpenCart)**: ΔΕΝ
+  αγγίχθηκε καθόλου. Multi-domain -- το Phase 1 tool ΔΕΝ υποστηρίζει
+  πολλά domains στο ίδιο OLS instance ακόμα (δες #14 παρακάτω).
+
+--- Virtualmin plugin hook API (recap από την αρχική έρευνα, βλ. plan file) ---
+Ένα Virtualmin webserver plugin = Webmin module με `virtual_feature.pl`.
+Μοναδική υποχρεωτική function: `feature_name()`. Βασικά hooks που θα
+χρειαστούν (dispatched από το Virtualmin plugin loader, γενικά
+`feature_*` naming):
+  feature_check, feature_depends, feature_clash, feature_suitable,
+  feature_setup, feature_modify, feature_delete, feature_validate,
+  feature_backup/feature_restore/feature_clone, feature_bandwidth
+Webserver-specific (αφού `feature_provides_web` => 1):
+  feature_web_supports_suexec, feature_web_supported_php_modes,
+  feature_get_web_php_mode / feature_save_web_php_mode,
+  feature_restart_web / feature_restart_web_command,
+  feature_startstop / feature_stop_service / feature_start_service,
+  feature_get_web_log,
+  feature_list_web_redirects / feature_create_web_redirect,
+  feature_supports_web_default / feature_is_web_default / feature_set_web_default,
+  feature_supports_sni,
+  feature_change_web_access_log / feature_change_web_error_log
+SSL γίνεται ΞΕΧΩΡΙΣΤΟ companion plugin (`feature_provides_ssl` => 1),
+μιμείται το core Virtualmin split "Website" vs "SSL Website"
+(`feature-web.pl` vs `feature-ssl.pl`). Apache-vs-άλλο-webserver είναι
+**per-domain toggle**, με mutual exclusion μέσω `feature_clash()`/
+`feature_depends()` -- ΟΧΙ global replacement. Αυτό σημαίνει το Phase 2
+module πρέπει να σχεδιαστεί ως ΕΠΙΛΟΓΗ ανά domain στο Virtualmin UI,
+όχι ως blanket "όλα σε OLS" (διαφορετικό μοντέλο από το Phase 1 bridge
+που υποθέτει "όλο το VPS σε OLS").
+Virtualmin core team ΔΕΝ θα βοηθήσει χωρίς χρηματοδότηση (forum.virtualmin.com/t/litespeed-web-server/125476) -- greenfield, κανένα προηγούμενο module να αντιγραφεί.
+
+--- Πώς ο Phase 1 κώδικας mapάρει σε μελλοντικά hooks ---
+- `Parser.pm` + `Generator.pm` (ήδη δομημένα ως ανεξάρτητα callable
+  Perl subs, ΟΧΙ inline σε script) -- σχεδόν αυτούσια μέσα σε
+  `feature_setup`/`feature_modify` (parse το τρέχον Apache vhost state
+  από Virtualmin's ίδιο domain object `$d` αντί από το conf αρχείο --
+  ΠΡΟΣΟΧΗ, μεγάλη αλλαγή: το Phase 1 διαβάζει το ΠΑΡΑΓΟΜΕΝΟ Apache conf
+  αρχείο· ένα πραγματικό module έχει ΑΠΕΥΘΕΙΑΣ πρόσβαση στο Virtualmin
+  domain object $d, οπότε πιθανώς να αξίζει να παράγει vhconf.conf
+  ΚΑΤΕΥΘΕΙΑΝ από το $d, ΟΧΙ να ξαναδιαβάζει το Apache conf σαν
+  intermediate step -- να αποφασιστεί).
+- `switch-webserver.sh`'s λογική (safe stop/start με fuser -k
+  fallback) -- μέσα σε `feature_restart_web`/`feature_stop_service`/
+  `feature_start_service`.
+- `error_log`/`access_log` paths ήδη εξάγονται από τον Parser --
+  άμεσα χρήσιμα για `feature_get_web_log`.
+- ΛΕΙΠΕΙ ακόμα (δεν χρειάστηκε στο Phase 1, θα χρειαστεί στο Phase 2):
+  κανένα `feature_delete` equivalent (αφαίρεση domain's OLS vhost +
+  listener map entry όταν διαγράφεται domain), κανένα `feature_clone`/
+  `feature_backup`/`feature_restore`.
+
+--- Multi-domain: τι θα χρειαστεί που δεν υπάρχει στο Phase 1 ---
+Το Phase 1 υποθέτει ΕΝΑ domain ανά OLS instance/VPS. Για
+shared.socialme.gr (30+ WordPress) θα χρειαστεί:
+- Πολλαπλά `map` entries στον ΙΔΙΟ listener (SNI routing) αντί για
+  ξεχωριστό listener block ανά domain (ήδη έτσι είναι το πρότυπο OLS
+  σχήμα -- ένας listener :443, πολλά virtualHost mapped πάνω του).
+  Το install.sh/translate.pl ΔΕΝ το κάνουν αυτό ακόμα (γράφουν πάντα
+  νέο listener block ανά domain).
+  - `vh_name` ήδη παράγεται μοναδικό ανά domain (derived από hostname) --
+  καλή βάση, καμία αλλαγή χρειάζεται εκεί.
+- `ols-sync@.service` είναι ήδη templated (`%i` = vh_name) -- έτοιμο
+  για πολλά instances.
+- `ols-healthcheck.sh`/`ols-reconcile.sh` ΗΔΗ loop over ΟΛΑ τα
+  `/etc/ols-bridge/*.env` -- ήδη multi-domain-ready, καμία αλλαγή.
+- Fallback watchdog (`Conflicts=`) είναι VPS-wide (OLS ή Apache, όχι
+  per-domain) -- λογικό να παραμείνει έτσι ακόμα και σε multi-domain
+  VPS (simplicity), αλλά σημαίνει ΟΛΑ τα domains του VPS πέφτουν μαζί
+  σε Apache αν αποτύχει το OLS. Αποδεκτό tradeoff, αλλά ρητά σημείωσέ
+  το στον χρήστη πριν προχωρήσεις σε multi-domain VPS.
+
+--- Checklist πραγμάτων που ΠΡΕΠΕΙ να ελεγχθούν σε ΚΑΘΕ νέο VPS ---
+(συλλογή από τα gaps παρακάτω, χρήσιμο σαν γρήγορη λίστα)
+1. `user`/`group` του OLS -> www-data (βλ. #4)
+2. `vhRoot` πραγματικός φάκελος, όχι σχετικό path (βλ. #9)
+3. `errorlog {}` χρειάζεται explicit `logLevel` (βλ. #6)
+4. `maxConns` >= πραγματικό `pm.max_children` του php-fpm pool (βλ. #18)
+5. `arm-failover.sh` ΜΟΝΟ ακριβώς πριν το πραγματικό cutover, ΠΟΤΕ στο
+   base install (βλ. #16)
+6. `ols-reconcile.timer` ενεργό εξ αρχής (αβλαβές πριν το cutover,
+   απαραίτητο μετά -- βλ. #22)
+7. Webmin apache monitor -> `nosched=1` (βλ. #19, ΠΡΟΣΟΧΗ: user
+   αποφάσισε να ΜΗΝ αλλάξουμε το `collect_restart` global flag, βλ. #22)
+8. Persistent journald storage (βλ. #21) -- βοηθάει diagnostics
+9. `pkill -f` ΠΟΤΕ σε SSH one-liners -- self-match risk (βλ. #20)
+
+=====================================================================
+
+GAPS (seed, 2026-08-20, από το pilot ergastiri.gr / 10.0.0.15):
+
+1. Options +SymLinksIfOwnerMatch
+   Το OLS δεν έχει per-vhost equivalent με έλεγχο ιδιοκτησίας συμβολικού
+   δεσμού· μόνο global on/off (allowSymbolLink / checkSymbolLink στο
+   server-level fileAccessControl block). Ρίσκο σε multi-tenant/shared
+   hosting σενάρια όπου ένα site θα μπορούσε να symlink-άρει προς αρχεία
+   άλλου site. Αποδεκτό gap σε single-tenant VPS σαν το pilot.
+
+2. Options +IncludesNOEXEC (SSI)
+   Δεν έχει διερευνηθεί πλήρως η SSI υποστήριξη του OLS. Το WordPress site
+   του pilot δεν χρησιμοποιεί SSI, άρα αδοκίμαστο.
+
+3. Γνήσιο CGI execution (ScriptAlias / context type cgi)
+   Ξεχωριστό μονοπάτι από το FastCGI/FPM που χρησιμοποιούμε για PHP. Στο
+   pilot το cgi-bin περιέχει μόνο αδρανή Virtualmin stubs (phpX.cgi), άρα
+   η context type=cgi γράφεται αλλά δεν έχει δοκιμαστεί end-to-end με
+   πραγματικό CGI script. Χρειάζεται δικό του test site.
+
+
+OPERATIONAL FINDINGS (όχι gaps, αλλά σημαντικά για μελλοντικά sites):
+
+4. Worker identity: OLS's default global user/group (nobody:nogroup) ΔΕΝ
+   έχει πρόσβαση στα home directories των domains (π.χ. /home/ergastiri
+   είναι 750, ergastiri:ergastiri). Το Virtualmin παραχωρεί πρόσβαση στον
+   Apache μέσω group membership: το www-data είναι supplementary member
+   της ομάδας κάθε domain (π.χ. `ergastiri:x:1000:www-data` στο
+   /etc/group). ΔΙΟΡΘΩΘΗΚΕ αλλάζοντας το global user/group του OLS σε
+   www-data:www-data στο httpd_config.conf -- αυτό ισχύει για ΟΛΑ τα
+   μελλοντικά domains στο ίδιο VPS αυτόματα, καμία αλλαγή permissions
+   χρειάστηκε στο Virtualmin. ΣΗΜΑΝΤΙΚΟ: αυτό πρέπει να γίνεται σε ΚΑΘΕ
+   νέο VPS που παίρνει OLS -- αλλιώς κάθε site θα δίνει 403.
+
+5. `RewriteFile` directive: η επίσημη τεκμηρίωση (Rewrite_Help.html) δεν
+   καθορίζει ρητά πώς γίνεται resolve το path -- αποφύγαμε το ρίσκο
+   γράφοντας τα rewrite rules INLINE μέσα στο `rewrite {}` block αντί για
+   ξεχωριστό αρχείο (η ίδια η τεκμηρίωση προτείνει "just copy and paste").
+
+6. `errorlog {}` block ΑΠΑΙΤΕΙ ρητό `logLevel` όταν δηλώνεται explicit
+   (χωρίς αυτό, `openlitespeed -t` δίνει πραγματικό [ERROR], όχι μόνο
+   WARN). Set σε "WARN" ως λογική αντιστοιχία με το Apache default.
+
+7. `openlitespeed -t` είναι ΠΟΛΥ επιεικές: ένα άγνωστο/λάθος directive
+   γίνεται μόνο [WARN] (π.χ. δοκιμάστηκε με `broken_directive_xyz`), και
+   το exit code ΔΕΝ είναι αξιόπιστο δείκτης (exit=1 σε καθαρό config με
+   μόνο warnings, exit=0 σε config με πραγματικό λάθος directive). Το
+   `-t` χρησιμοποιείται μόνο ως advisory/log, ΟΧΙ ως gate -- ο πραγματικός
+   φραγμός ασφαλείας είναι το δικό μας "unrecognized directive" safeguard
+   στον Parser, plus το healthcheck timer μετά το reload.
+
+8. `sslProtocol` bitmask: 24 (=8 TLSv1.2 + 16 TLSv1.3) επαληθεύτηκε
+   ΕΜΠΕΙΡΙΚΑ (TLS1.1 handshake απέτυχε σκόπιμα, TLS1.2 πέτυχε) στις
+   2026-08-20. Η επίσημη τεκμηρίωση δείχνει μόνο UI checkboxes, όχι raw
+   αριθμητικές τιμές.
+
+9. `vhRoot` πρέπει να είναι πραγματικός, προσβάσιμος φάκελος (π.χ.
+   `/home/ergastiri/`) -- ΟΧΙ σχετικό path σαν το default παράδειγμα
+   (`ergastiri/`, που γίνεται resolve σχετικά με $SERVER_ROOT και δεν
+   υπάρχει).
+
+10. ΣΗΜΑΝΤΙΚΟ -- `/etc/init.d/lsws stop` (LSB script, αυτό που καλεί το
+    lsws.service ως ExecStop) ΔΕΝ σκοτώνει αξιόπιστα όλες τις worker
+    διεργασίες του OLS. Επιβεβαιώθηκε στην πράξη (2026-08-20): μετά από
+    `systemctl stop lsws`, το systemd κατέγραψε "Unit process ... remains
+    running after unit stopped" για ΚΑΙ ΤΙΣ 4 litespeed διεργασίες, οι
+    θύρες 80/443 έμειναν κατειλημμένες, και η επόμενη `systemctl start
+    apache2` απέτυχε με "Address already in use" -- πραγματικό, αν και
+    σύντομο, downtime στο site. ΔΙΟΡΘΩΘΗΚΕ με `ExecStopPost=-fuser -k
+    80/tcp 443/tcp` στο lsws.service.d/override.conf (τρέχει σε ΚΑΘΕ
+    stop, όχι μόνο στο OnFailure= path) + το βοηθητικό script
+    `switch-webserver.sh {ols|apache}` για χειροκίνητες εναλλαγές, που
+    περιμένει ρητά να ελευθερωθούν οι θύρες πριν ξεκινήσει το άλλο.
+    ΠΟΤΕ να μη γίνεται χειροκίνητο `systemctl stop lsws && systemctl
+    start apache2` χωρίς αυτό το safety net.
+
+11. ΕΡΓΑΛΕΙΑ ΠΟΥ ΧΤΙΣΤΗΚΑΝ ΜΕΧΡΙ ΤΩΡΑ (inventory, 2026-08-20, στο VPS
+    10.0.0.15 κάτω από /root/ols-bridge/):
+    - lib/Virtualmin/OLSBridge/Parser.pm    -- διαβάζει το πραγματικό
+      Apache vhost conf + .htaccess, εξάγει δομημένα δεδομένα, μπλοκάρει
+      σε "unrecognized directive"
+    - lib/Virtualmin/OLSBridge/Generator.pm -- παράγει native OLS
+      vhconf.conf (rewrite rules INLINE, όχι RewriteFile -- βλ. #5)
+    - lib/Virtualmin/OLSBridge/DirectiveMap.pm -- δηλωτικό registry
+      "τι υλοποιείται σήμερα" (coverage table)
+    - translate.pl -- ο driver: parse -> safety gate -> generate ->
+      atomic write (skip αν byte-identical) -> advisory `-t` -> optional
+      `--reload`. Usage: `perl translate.pl [--dry-run] [--reload]`
+    - systemd/ols-config-test.sh -> /usr/local/bin/ -- wrapper γύρω από
+      `openlitespeed -t` που ελέγχει για πραγματικά [ERROR] (βλ. #7),
+      χρησιμοποιείται ως ExecStartPre του lsws.service
+    - systemd/lsws-override.conf -> /etc/systemd/system/lsws.service.d/
+      override.conf -- Conflicts=/Before=/OnFailure=apache2.service,
+      ExecStartPre=config test, ExecStopPost=fuser -k (βλ. #10)
+    - systemd/apache2-override.conf -> /etc/systemd/system/
+      apache2.service.d/override.conf -- συμμετρικό Conflicts=
+    - systemd/apache-failover.sh + apache-failover.service -- το
+      OnFailure= target: επιβεβαιώνει failed state, fuser -k, start
+      apache2, log σε /var/log/ols-sync/failover.log
+    - systemd/ols-healthcheck.sh + .service + .timer -- δεύτερο δίχτυ
+      (curl κάθε 30s, 3 συνεχόμενες αποτυχίες -> failover), log σε
+      /var/log/ols-sync/healthcheck.log
+    - systemd/ols-sync-watch.sh + ols-sync@.service -- inotify watcher
+      πάνω σε vhost conf dir + htaccess dir + ssl dir, debounce 2s,
+      καλεί `translate.pl --reload`
+    - systemd/switch-webserver.sh -> /usr/local/bin/ -- ΑΣΦΑΛΗΣ χειροκίνητη
+      εναλλαγή: `switch-webserver.sh {ols|apache}`, περιμένει ρητά να
+      ελευθερωθούν οι θύρες. ΝΑ ΧΡΗΣΙΜΟΠΟΙΕΙΤΑΙ ΠΑΝΤΑ αντί για raw
+      systemctl stop/start (βλ. #10)
+    Ενεργά: ols-sync@ergastiri.service, ols-healthcheck.timer. Τρέχουσα
+    κατάσταση web server (OLS/Apache): ελέγχεται δυναμικά, όχι σταθερή --
+    γίνονται δοκιμές.
+
+12. PERFORMANCE COMPARISON (2026-08-20, PageSpeed Insights, ergastiri.gr,
+    single runs -- ΔΕΝ είναι rigorous benchmark, βλ. σύσταση παρακάτω):
+    | Παραλλαγή              | Mobile | Desktop |
+    |------------------------|--------|---------|
+    | Apache (baseline)      |   81   |   92    |
+    | OLS, χωρίς cache       |   67   |   91    |
+    | OLS + LSCache (partial)|   71   |   97    |
+
+    ΑΝΑΛΥΣΗ:
+    - Ο Apache σε αυτό το VPS ήδη τρέχει mpm_event + proxy_fcgi προς το
+      ΙΔΙΟ php-fpm socket που χρησιμοποιεί και το OLS -- δηλαδή ήδη
+      modern, async αρχιτεκτονική, ΟΧΙ το παλιό mod_php/prefork που
+      συνήθως συγκρίνουν τα "OLS Nx πιο γρήγορο" benchmarks/claims. Άρα
+      καμία μεγάλη διαφορά raw ταχύτητας δεν είναι αναμενόμενη ΧΩΡΙΣ
+      caching -- και αυτό επιβεβαιώνεται (desktop σχεδόν ίδιο, mobile
+      μάλιστα χειρότερο χωρίς cache, πιθανώς λόγω run-to-run variance
+      της ίδιας της Lighthouse μέτρησης, ±5-10 πόντοι σύνηθες ΧΩΡΙΣ
+      καμία αλλαγή).
+    - Compression επιβεβαιώθηκε ενεργό στο OLS (`content-encoding: gzip`)
+      -- δεν είναι misconfiguration αυτό.
+    - Το πραγματικό "advantage" των claims είναι το πλήρες LSCache
+      στοίβαγμα (server-side full-page cache + WP plugin), όχι ο bare
+      web server swap. Το "OLS + LSCache" test ήταν ΜΕΡΙΚΗ/ρηχή
+      ενεργοποίηση (βλ. #13) -- αναμενόμενο να μη δείξει το πλήρες
+      δυναμικό.
+    - ΣΥΣΤΑΣΗ: μονή μέτρηση PageSpeed δεν αρκεί για συμπέρασμα. Χρειάζεται
+      είτε `wrk`/`ab` για raw throughput/latency (held-constant URL mix,
+      sequential A/B), είτε πολλαπλά PageSpeed runs (median όχι single
+      sample) ΜΕΤΑ από σωστό στήσιμο LSCache (βλ. #13).
+
+16. ΣΟΒΑΡΟ INCIDENT (2026-08-20, bhome.shop) -- το `install.sh` εγκαθιστούσε
+    τα `lsws-override.conf`/`apache2-override.conf` (το `Conflicts=`
+    μεταξύ lsws/apache2) ΚΑΤΑ ΤΗΝ ΑΡΧΙΚΗ εγκατάσταση, ενώ έπρεπε μόνο τη
+    στιγμή του πραγματικού cutover (αυτό το ίδιο το σχόλιο μέσα στο
+    lsws-override.conf προειδοποιούσε ήδη, αλλά το install.sh δεν το
+    σεβάστηκε). Επακόλουθο: ένα απλό `systemctl restart lsws` για δοκιμή
+    στις TEST θύρες (18080/18443) ενεργοποίησε το `Conflicts=` και
+    σταμάτησε τον Apache -- ενώ το lsws δεν άκουγε ΚΑΘΟΛΟΥ σε 80/443.
+    Αποτέλεσμα: το site έπεσε εντελώς (τίποτα δεν σέρβιρε 80/443) μέχρι
+    να το προσέξουμε. ΔΙΟΡΘΩΘΗΚΕ:
+    - Νέο ξεχωριστό script `arm-failover.sh` που εγκαθιστά ΜΟΝΟ ΤΟ τα
+      δύο override.conf -- τρέχει ΜΟΝΟ ως ρητό βήμα ΑΚΡΙΒΩΣ πριν το
+      πραγματικό cutover (μετά την επιτυχή δοκιμή σε test θύρες, πριν
+      το listener switch σε 80/443 + `switch-webserver.sh ols`).
+    - Το `install.sh` πλέον ΔΕΝ εγκαθιστά τα override.conf καθόλου.
+    - ΜΑΘΗΜΑ: το `switch-webserver.sh` είναι πάντα ασφαλές μόνο του (δεν
+      εξαρτάται από το Conflicts=, κάνει το δικό του explicit
+      stop+fuser-k+start) -- ο κίνδυνος είναι ΜΟΝΟ όταν κάνεις raw
+      `systemctl restart/start lsws` ΑΦΟΥ έχει ήδη γίνει armed το
+      Conflicts=. Προτίμα πάντα το switch-webserver.sh, ποτέ raw
+      systemctl, όταν υπάρχει ενδεχόμενο να είναι armed.
+
+19. ΠΟΛΥ ΣΗΜΑΝΤΙΚΟ αρχιτεκτονικό εύρημα (2026-08-21, bhome.shop): το
+    **Webmin/Virtualmin έχει δικό του service monitor**
+    (`/etc/webmin/status/monitor.pl`, cron κάθε 5 λεπτά --
+    `/etc/cron.d/webmin` ή root crontab) που παρακολουθεί το apache2
+    (`/etc/webmin/status/services/apache.serv`, `nosched=0` by default)
+    και το ΞΑΝΑΣΗΚΩΝΕΙ ΑΥΤΟΜΑΤΑ αν το βρει σταματημένο -- ΑΝΕΞΑΡΤΗΤΑ από
+    το δικό μας bridge/OLS. Επιβεβαιώθηκε στην πράξη: σταματήσαμε τον
+    Apache (deliberate switch σε OLS), και μέσα σε ~90 δευτερόλεπτα το
+    monitor.pl τον ξανάρχισε -- που λόγω του armed `Conflicts=` έριξε
+    πίσω το OLS αυτόματα! Αυτό είναι ΘΕΜΕΛΙΩΔΕΣ πρόβλημα για οποιαδήποτε
+    ΔΙΑΡΚΗ χρήση του OLS ως primary: το Virtualmin/Webmin θα «παλεύει»
+    ενάντια σε κάθε cutover μέχρι να το ξέρει. ΔΙΟΡΘΩΘΗΚΕ (προσωρινά,
+    ανά VPS): `sed -i 's/^nosched=0/nosched=1/' /etc/webmin/status/services/apache.serv`
+    απενεργοποιεί το auto-restart-on-down ΜΟΝΟ για το apache, αφήνει
+    άθικτο το Webmin UI status page. ΕΚΚΡΕΜΕΙ (Phase 2): το install.sh /
+    arm-failover.sh θα έπρεπε να κάνει αυτή τη ρύθμιση αυτόματα ως μέρος
+    του cutover, αλλιώς κάθε νέο VPS θα ξαναπέσει στο ίδιο πρόβλημα.
+    Επίσης άξιζε να ελεγχθεί αν υπάρχει αντίστοιχο behavior και σε άλλα
+    VPS (π.χ. shared.socialme.gr).
+
+23. OOM CRASH (2026-08-22, bhome.shop): πραγματικό reboot του VPS
+    (uptime 2 λεπτά όταν εντοπίστηκε), ο χρήστης το απέδωσε σε έλλειψη
+    RAM. ΔΕΝ βρέθηκε άμεσο log evidence για την ίδια τη στιγμή του crash
+    -- ο journal (ακόμη και persistent storage, βλ. #21) δεν πρόλαβε να
+    γράψει τίποτα πριν το απότομο reset (μόνο ΕΝΑ boot entry στο
+    `journalctl --list-boots`, ξεκινώντας ΜΕΤΑ το reboot), το Imunify
+    console.log ξεκίνησε κι αυτό φρέσκο, κανένα παραδοσιακό syslog/
+    kern.log σε αυτό το journald-only setup. ΘΕΤΙΚΟ: το OLS ξανασηκώθηκε
+    ΜΟΝΟ ΤΟΥ σωστά μετά το reboot (lsws.service enabled + `Before=
+    apache2.service` κέρδισε το race, apache2 έμεινε stopped μέσω
+    Conflicts=) -- επιβεβαίωση ότι η boot-persistence δουλειά μας ήταν
+    σωστή, καμία χειροκίνητη επέμβαση χρειάστηκε.
+    ΥΠΟΨΙΑ ρίζας (λογική, όχι αποδεδειγμένη): σύνολο RAM μόλις 4.7GB.
+    Imunify's rustbolit resident scanner claim έως 2GB + php-fpm
+    pm.max_children=20 (ως ~250MB/worker υπό WooCommerce φόρτο θα
+    έφτανε ~5GB μόνο αυτό) + mariadb -- θεωρητικό worst-case ΠΟΛΥ πάνω
+    από τα διαθέσιμα 4.7GB. Το δικό μας `maxConns=100` (τότε) πιθανώς
+    συνέβαλε επιτρέποντας πολύ περισσότερα ταυτόχρονα requests να
+    φτάσουν στο php-fpm queue απ' ό,τι πριν (βλ. #18 για τη διόρθωση).
+    ΕΝΕΡΓΕΙΕΣ: (α) `maxConns` -> δυναμικό στο πραγματικό
+    pm.max_children (βλ. #18), (β) Imunify resident_ram 2048->1024
+    (βλ. #19b). ΔΕΝ έγινε: αύξηση swap (μόνο 2GB σήμερα), μείωση
+    pm.max_children -- ο χρήστης δεν το ζήτησε, μόνο τα δύο παραπάνω.
+    ΑΞΙΖΕΙ να επανεξεταστεί αν ξανασυμβεί: swap size, ή αν το VPS είναι
+    genuinely under-provisioned για το πραγματικό workload του
+    (host-level θέμα, εκτός SSH-only εμβέλειας).
+
+22. ΛΥΘΗΚΕ #19/#21 -- Η ΠΡΑΓΜΑΤΙΚΗ ΑΙΤΙΑ ΒΡΕΘΗΚΕ (2026-08-21, bhome.shop,
+    με tight process-monitoring loop, 1 δείγμα/δευτερόλεπτο):
+    `/usr/share/webmin/virtual-server/collectinfo.pl` (πυρήνας
+    Virtualmin, ΟΧΙ το γενικό Webmin status monitor) καλεί
+    `systemctl start apache2` ως side effect. Προγραμματισμένο μέσω
+    Webmin's ΕΣΩΤΕΡΙΚΟΥ cron scheduler (όχι system crontab):
+    `/etc/webmin/webmincron/crons/174440333759991.cron` με
+    `mins=4,34` -- τρέχει ΔΥΟ φορές την ώρα (λεπτά :04 και :34), ΚΑΘΕ
+    ώρα, ΓΙ' ΑΥΤΟ φαινόταν σαν ασαφές μοτίβο νωρίτερα. Το ίδιο το
+    collectinfo.pl ΔΕΝ αναφέρει apache πουθενά στον κώδικά του -- η
+    κλήση `systemctl start apache2` έρχεται από κάποια shared
+    Virtualmin/Webmin library function που φορτώνεται στην εκκίνηση
+    ΚΑΘΕ virtual-server script (bootstrap "ensure core services"
+    λογική), άγνωστη σε ημάς ακριβής γραμμή κώδικα -- δεν χρειάστηκε να
+    βρεθεί για να φτιαχτεί λύση.
+    ΔΙΟΡΘΩΘΗΚΕ (Phase 1 mitigation, ΟΧΙ patch σε Virtualmin core code):
+    νέο `ols-reconcile.sh` + `.service` + `.timer` (τρέχει κάθε 60s):
+    αν βρει apache2 active ΚΑΙ lsws καθαρά σταματημένο (ΟΧΙ failed --
+    `systemctl is-failed lsws` != "failed", διάκριση κρίσιμη ώστε να ΜΗΝ
+    παλεύει ενάντια σε πραγματικό OLS πρόβλημα) ΚΑΙ καμία πρόσφατη
+    healthcheck αποτυχία καταγεγραμμένη -- ξανακάνει `systemctl start
+    lsws` (που μέσω Conflicts= σταματάει ξανά το apache2 αυτόματα).
+    Δοκιμάστηκε ελεγχόμενα: προσομοιώθηκε το πρόβλημα (χειροκίνητο
+    `systemctl start apache2`), το reconciler το διόρθωσε μέσα σε ~60s.
+    Πλέον μέρος του install.sh (`systemctl enable --now
+    ols-reconcile.timer` στο βήμα 7, ενεργό εξ ορισμού από την
+    εγκατάσταση -- αβλαβές πριν το arm-failover.sh αφού χωρίς Conflicts=
+    δεν σταματάει τίποτα).
+    ΕΚΚΡΕΜΕΙ (Phase 2): η σωστή, μόνιμη λύση είναι να μάθει το ίδιο το
+    Virtualmin ότι το domain δεν χρησιμοποιεί πια Apache (πραγματικό
+    virtual-server module) -- το reconcile.sh είναι patch, όχι θεραπεία.
+    Άξιζε επίσης έλεγχος αν άλλα domains/VPS έχουν το ίδιο webmincron
+    entry (πιθανώς ΝΑΙ, μέρος default Virtualmin εγκατάστασης).
+
+    ΑΚΡΙΒΗΣ ΡΙΖΑ ΒΡΕΘΗΚΕ ΜΕΤΑ (ίδια μέρα): το config flag
+    `collect_restart=1` στο `/etc/webmin/virtual-server/config` (Virtualmin
+    module config, ΟΧΙ το `edit_status.cgi`/"Background Status Collection"
+    του γενικού `system-status` module -- αυτό είναι ΑΛΛΟ, ξεχωριστό job,
+    interval=3600, άσχετο). `collect_interval=30` εξηγεί το :04/:34
+    pattern (30 λεπτά). Ο κώδικας: `collectinfo.pl:27
+    if ($config{'collect_restart'}) { &restart_collected_services($info) }`
+    -- και το `restart_collected_services()` (`collect-lib.pl:767`)
+    ελέγχει ΟΛΑ όσα το Virtualmin θεωρεί πυρήνα services (apache, mysql,
+    postfix, bind, dovecot, proftpd, κλπ. -- λίστα `@virtualmin_packages`)
+    και ξανασηκώνει ό,τι βρει down μέσω `start_service_<feature>()`.
+    Είναι δηλαδή ΓΕΝΙΚΟ self-healing feature του Virtualmin για ΟΛΟ το
+    stack, όχι bug ειδικά εναντίον μας.
+    ΑΠΟΦΑΣΗ χρήστη (2026-08-21): ΝΑ ΜΗΝ αλλάξει το `collect_restart` τώρα
+    -- μένει `=1` (ενεργό), ώστε να συνεχίσει να προστατεύει mysql/
+    postfix/κλπ σε ΟΛΑ τα domains του VPS. Το δικό μας `ols-reconcile.sh`
+    (§ παραπάνω) παραμένει η mitigation για το apache↔OLS σκέλος. Σωστή,
+    μόνιμη λύση: να αντιμετωπιστεί στο πραγματικό Virtualmin
+    OpenLiteSpeed module (Phase 2) -- εκεί το module θα μπορούσε να
+    registerάρει το OLS σαν το σωστό `start_service_apache`-equivalent
+    ώστε το ίδιο το Virtualmin να ξέρει τι πραγματικά τρέχει, αντί να
+    παλεύουμε reactively.
+
+21. ΑΝΕΞΗΓΗΤΟ event (2026-08-21, bhome.shop): το lsws βρέθηκε σταματημένο
+    (καθαρό ExecStop+ExecStopPost, όχι crash) στις 11:34:09, χωρίς να το
+    ζητήσει κανείς. Αποκλείστηκαν: reboot (uptime έδειχνε συνεχόμενο από
+    13-Aug), το δικό μας ols-healthcheck.sh (log είχε μόνο τα παλιά
+    entries από 10:58-10:59, τίποτα νεότερο), ο Webmin apache monitor
+    (αγγίζει μόνο το apache.serv, όχι lsws). ΔΕΝ βρέθηκε η πραγματική
+    αιτία -- το systemd journal ήταν σε volatile storage (tmpfs) και
+    πιθανώς rotated λόγω του flood από ~90 γραμμές SIGKILL του
+    προηγούμενου incident, χάνοντας το context. ΔΙΟΡΘΩΘΗΚΕ (μερικώς):
+    ενεργοποιήθηκε persistent journald storage
+    (`mkdir /var/log/journal && systemd-tmpfiles --create --prefix
+    /var/log/journal && systemctl restart systemd-journald`) ώστε την
+    επόμενη φορά να μη χαθεί το context. ΕΚΚΡΕΜΕΙ: αν ξανασυμβεί, θα
+    έχουμε πλέον logs για να το εντοπίσουμε. Υποψίες που ΔΕΝ
+    επιβεβαιώθηκαν αλλά αξίζει να ελεγχθούν στο μέλλον: κάποιο ΑΛΛΟ
+    Virtualmin/Webmin background task πέρα από το γνωστό status monitor
+    (π.χ. κάτι στο webmin-virtual-server module που ελέγχει "είναι ο
+    web server up" με τρόπο που δεν ανιχνεύσαμε).
+
+20. Δευτερεύον gotcha (2026-08-21): `pkill -f openlitespeed` σε SSH
+    command μπορεί να «πιάσει» και να σκοτώσει ΤΗΝ ΙΔΙΑ την εντολή/shell
+    που το τρέχει (αφού η ίδια η command line περιέχει τη λέξη
+    "openlitespeed" ως argument), κόβοντας το SSH session απότομα (exit
+    255, καθόλου output). Χρήση `killall -9 openlitespeed` αντί αυτού
+    (matches by exact process name, όχι full command line).
+
+18. ΣΗΜΑΝΤΙΚΟ performance bug (2026-08-21, bhome.shop), ΔΙΟΡΘΩΘΗΚΕ ΞΑΝΑ
+    (2026-08-22, μετά από πραγματικό OOM crash): το `extprocessor` block
+    είχε αρχικά `maxConns 10` (αντιγραμμένο σκέτο από το OLS default
+    Example vhost) -- το πραγματικό php-fpm pool επιτρέπει
+    `pm.max_children = 20`, άρα το OLS στραγγάλιζε τις συνδέσεις στο
+    ΜΙΣΟ της πραγματικής χωρητικότητας, φαινόμενο τεχνητά πιο αργό από
+    τον Apache (proxy_fcgi) που δεν είχε τέτοιο cap.
+    ΠΡΩΤΗ διόρθωση (2026-08-21): `maxConns` -> 100 (γενναιόδωρο ceiling,
+    σκεπτικό "το ίδιο το php-fpm pool παραμένει ο πραγματικός
+    περιοριστής, οπότε υψηλότερη τιμή είναι αβλαβής"). ΛΑΘΟΣ σκεπτικό,
+    ΑΝΑΤΡΑΠΗΚΕ την επόμενη μέρα: σε VPS με περιορισμένη RAM (4.7GB), ένα
+    υψηλότερο `maxConns` επιτρέπει ΠΟΛΥ περισσότερα ταυτόχρονα requests
+    να φτάσουν στην ουρά του php-fpm ταυτόχρονα απ' ό,τι θα χωρούσε
+    ασφαλώς η μνήμη του server όταν όλα εξυπηρετούνται -- "τα επιπλέον
+    απλά περιμένουν στην ουρά" είναι σωστό στο επίπεδο php-fpm, αλλά δεν
+    βάζει κανένα όριο στο πόση μνήμη δεσμεύεται όσο περιμένουν.
+    Συνέβαλε (πιθανώς, όχι αποδεδειγμένα 100%) σε πραγματικό OOM
+    crash/reboot του VPS στις 2026-08-22.
+    ΤΕΛΙΚΗ διόρθωση (2026-08-22): το `maxConns` πλέον διαβάζεται
+    ΔΥΝΑΜΙΚΑ από το πραγματικό `pm.max_children` του php-fpm pool
+    (νέα function `Parser::find_php_fpm_max_children($socket_path)` --
+    σαρώνει `/etc/php/*/fpm/pool.d/*.conf` για το pool file με matching
+    `listen=` directive, διαβάζει το `pm.max_children` του). Fallback
+    στο 20 ΜΟΝΟ αν δεν βρεθεί pool file (δεν θα έπρεπε να συμβεί
+    κανονικά). ΜΑΘΗΜΑ: "μεγαλύτερο = αβλαβές" ΔΕΝ ισχύει πάντα σε
+    μικρά VPS -- ταίριαξε την ΠΡΑΓΜΑΤΙΚΗ χωρητικότητα, μην υποθέτεις.
+
+19b. Imunify360 memory limit μειώθηκε (2026-08-22, μετά το OOM):
+    `imunify360-agent config update --json
+    '{"MALWARE_SCAN_INTENSITY": {"resident_ram": 1024}}'` -- ο resident
+    malware scanner (`/opt/rustbolit/rustbolit --resident`) είχε
+    `--memory=2G` (config key `resident_ram=2048`), μειώθηκε σε 1024
+    (1GB) κατόπιν αιτήματος χρήστη. Επίσημο imunify360-agent CLI, όχι
+    edit αρχείου. Θα ενεργοποιηθεί στην επόμενη επανεκκίνηση της
+    resident διεργασίας (δεν ήταν ενεργή τη στιγμή της αλλαγής για να
+    επιβεβαιωθεί άμεσα). Σχετικά config keys που ΔΕΝ αλλάχτηκαν:
+    `MALWARE_SCAN_INTENSITY.ram=2048` (scheduled scans),
+    `user_scan_ram=1024` (on-demand scans), `RESOURCE_MANAGEMENT.ram_limit=500`
+    (γενικό όριο imunify360-agent daemon, ξεχωριστό από τον scanner).
+
+17. `arm-failover.sh` bug (2026-08-21, βρέθηκε κατά το πρώτο πραγματικό
+    χρησιμοποίημά του, bhome.shop cutover): έψαχνε τα override.conf
+    σχετικά με τη ΔΙΚΗ ΤΟΥ θέση (`dirname "${BASH_SOURCE[0]}"`), που
+    σπάει μόλις εγκατασταθεί standalone στο `/usr/local/bin/` (install.sh
+    δεν αντέγραφε ολόκληρο το systemd/ dir πουθενά μόνιμα). ΔΙΟΡΘΩΘΗΚΕ:
+    (α) fixed path `/opt/ols-bridge/systemd/` αντί για relative-to-self,
+    (β) το install.sh πλέον αντιγράφει ΟΛΟΚΛΗΡΟ το `systemd/` dir στο
+    `/opt/ols-bridge/systemd/` ώστε να έχει μόνιμη θέση. bhome.shop
+    cutover ολοκληρώθηκε επιτυχώς μετά τη διόρθωση, χωρίς downtime.
+
+14. INSTALLABLE PACKAGE (2026-08-20): φτιάχτηκε `install.sh` + tarball
+    `ols-bridge-package.tar.gz` (scp το tarball σε νέο VPS, extract,
+    `./install.sh [domain]`). Auto-ανιχνεύει domain/paths από το enabled
+    Apache site (αν μόνο ένα υπάρχει), διορθώνει worker identity,
+    εγκαθιστά OLS+deps, στήνει test-port listeners (:18080/:18443),
+    ΠΟΤΕ δεν αγγίζει 80/443 αυτόματα. Domain-specific state σε
+    `/etc/ols-bridge/<vh_name>.env`, εργαλείο σε `/opt/ols-bridge/`.
+    ΠΕΡΙΟΡΙΣΜΟΣ: μόνο ΕΝΑ domain ανά VPS δοκιμασμένο μέχρι στιγμής
+    (ergastiri.gr, bhome.shop) — shared.socialme.gr (30+ WordPress) θα
+    χρειαστεί γνήσια multi-domain υποστήριξη στο httpd_config.conf
+    (πολλαπλά `map` entries σε κοινό listener, SNI ανά domain) που ΔΕΝ
+    έχει σχεδιαστεί/δοκιμαστεί ακόμα.
+
+15. ΝΕΕΣ αντιστοιχίσεις που προστέθηκαν δοκιμάζοντας στο bhome.shop
+    (WooCommerce site, πολύ πιο σύνθετο vhost/.htaccess από το
+    ergastiri.gr — δες DirectiveMap.pm για τα ακριβή entries):
+    - Πολλαπλά `ScriptAlias` (π.χ. cgi-bin + awstats) -- πλέον array,
+      όχι μόνο το τελευταίο.
+    - Vhost-level (όχι .htaccess) `RewriteEngine`/`RewriteCond`/
+      `RewriteRule` -- π.χ. HTTPS-enforce, www-canonicalize redirects.
+      Πολύ κοινό pattern, αναμενόμενο σε πολλά sites. Πάει σε top-level
+      `rewrite {}` block (όχι μέσα σε context), όπως λένε τα ίδια τα
+      OLS docs για non-doc-root rules.
+    - `RedirectMatch pattern target` -- μεταφράζεται σε ισοδύναμο
+      `RewriteRule pattern target [R]`.
+    - `<Files X> AuthType Basic; AuthUserFile PATH; require valid-user`
+      -- ΜΟΝΟ όταν το pattern ταιριάζει με το basename κάποιου
+      ScriptAlias target (μόνος ασφαλής τρόπος να ξέρουμε ποιο URL να
+      προστατέψουμε, αφού το Apache `<Files>` ταιριάζει με filename όχι
+      URL). Ξαναχρησιμοποιεί το ΥΠΑΡΧΟΝ htpasswd αρχείο απευθείας.
+    - Μεγάλο "browser caching boilerplate" .htaccess block
+      (AddType/ExpiresActive/ExpiresByType/AddOutputFilter DEFLATE/
+      FileETag/Header Pragma,Cache-Control,Set-Cookie) -- αναγνωρίζεται
+      ως ΑΔΡΑΝΕΣ (redundant με τα ήδη ενεργά OLS defaults: mime.properties,
+      server-level expires{}, gzip/brotli compression, δικό του ETag).
+      Ένα πραγματικό, τεκμηριωμένο κενό: το OLS server-level expires TTL
+      (1 εβδομάδα) μπορεί να είναι μικρότερο από ό,τι ζητάει κάποιο
+      .htaccess (π.χ. 1 χρόνο) -- χαμηλού ρίσκου, αποδεκτό.
+    - `Header set NAME "VALUE"` (πραγματικά headers, π.χ.
+      Referrer-Policy) -- ΥΛΟΠΟΙΗΘΗΚΕ κανονικά μέσω
+      `context / { extraHeaders <<<END ... END }`.
+    Επιβεβαιωμένο end-to-end στο bhome.shop (test ports 18080/18443):
+    HTTPS-enforce redirect δουλεύει, Referrer-Policy header παρών,
+    awstats auth context παράγεται σωστά (redirect-πριν-από-auth
+    συμπεριφορά ταυτίζεται με το πρωτότυπο Apache -- δεν είναι bug μας),
+    wp-json REST API 200 με πραγματικά δεδομένα (site έχει ενεργό
+    WooCommerce -- wc/v3 namespace).
+
+13. LSCache setup status (2026-08-20): το πρόσθετο WordPress
+    `litespeed-cache` (v7.9) είναι ΕΓΚΑΤΕΣΤΗΜΕΝΟ ΚΑΙ ΕΝΕΡΓΟ
+    (`wp plugin list` -> active). ΩΣΤΟΣΟ το server-side cache module του
+    OLS είναι ΑΠΕΝΕΡΓΟΠΟΙΗΜΕΝΟ:
+    - httpd_config.conf (server-level): `module cache { ls_enabled 1;
+      enableCache 0; enablePrivateCache 0; ... }` -- το module υπάρχει
+      αλλά το caching είναι OFF.
+    - vhconf.conf του ergastiri: ΔΕΝ έχει ΚΑΝΕΝΑ cache module block --
+      δεν είναι wired per-vhost καθόλου.
+    Αυτό εξηγεί γιατί το "OLS + LSCache" test έδειξε μόνο μερική
+    βελτίωση: το πρόσθετο τρέχει στο WordPress side, αλλά ο server δεν
+    κάνει καθόλου full-page caching ακόμα. Χρειάζεται: (α) ενεργοποίηση
+    `enableCache 1` σε server ή vhost level, (β) `module cache {}` block
+    μέσα στο vhconf.conf του ergastiri (override), (γ) επίσκεψη στο
+    wp-admin -> LiteSpeed Cache -> Dashboard για επιβεβαίωση ότι το
+    plugin ανιχνεύει server-side integration, (δ) ρύθμιση TTL/excludes
+    στο plugin. Η ενσωμάτωση OLS<->plugin γίνεται μέσω HTTP response
+    headers (`X-LiteSpeed-Cache-Control`) + purge API, ΟΧΙ μέσω .htaccess
+    rewrite rules -- άρα ο translator μας δεν χρειάζεται μεγάλη επέκταση
+    γι' αυτό, μόνο το vhost `module cache {}` block να παράγεται.
+
+=====================================================================
+24. VIRTUALMIN MODULE (openlitespeed + virtualmin-ols) -- fcgid gap
+=====================================================================
+Το Virtualmin module (`/root/ols-bridge/module/`, installer
+`install-module.sh`) δοκιμάστηκε πλήρως στο bhome.shop (10.0.0.16,
+Debian 13, Virtualmin 8.3.0, OLS primary):
+
+  - `virtualmin create-domain ... --virtualmin-ols` -> το plugin
+    feature_setup καλεί `ols-bridge add`, παράγει vhconf + listener map.
+  - `virtualmin enable-feature --virtualmin-ols` -> setup (idempotent).
+  - `virtualmin delete-domain` -> feature_delete καλεί `ols-bridge remove`
+    και καθαρίζει vhconf/map/env/ols-sync (με backup στο /root).
+  - HTTP/HTTPS 200 για το δοκιμαστικό domain, bhome.shop ανέπαφο.
+
+ΕΥΡΗΜΑ: το default Virtualmin template στο bhome δημιουργεί νέα domains σε
+`php_mode=fcgid` (AddType/AddHandler fcgid-script/FCGIWrapper μέσα στο
+<Directory>, FcgidMaxRequestLen top-level). Ο παλιός Parser τα θεωρούσε
+"unrecognized" -> safety gate -> το add αποτύχει. Διορθώθηκε:
+  - Parser: τα αναγνωρίζει, θέτει `php_fcgid=1`, προσθέτει known_gap.
+  - Generator: όταν δεν υπάρχει php_socket, παραλείπει το extprocessor και
+    στηρίζεται στο server-level `scriptHandler` (lsphp) του OLS.
+  - ΣΗΜΑΝΤΙΚΟ: έτσι ΧΑΝΕΤΑΙ το per-domain PHP version (το bhome τρέχει
+    lsphp83, το fcgid domain ζητούσε php8.1). Για ακριβή parity, το domain
+    πρέπει να είναι σε `php_mode=fpm` (όπως bhome.shop/shared2/svouraki).
+  - Ο translator πλέον δεν απαιτεί php_socket (πριν έκανε die).
+
+ΑΠΟΦΑΣΗ (2026-11-04): ΟΛΑ τα νέα domains σε PHP-FPM, γιατί ο OLS καταναλώνει
+fpm pools (per-domain PHP version + LSAPI parity). Υλοποίηση:
+  - Ο installer γράφει `php_suexec=3` στο /etc/webmin/virtual-server/config
+    και `web_php_suexec=3` στα templates 0/1 (με backup). Ετσι τα νέα domains
+    γεννιούνται `php_mode=fpm` => ο translator βλέπει `SetHandler proxy:unix`
+    και φτιάχνει extprocessor στο socket. ΔΕΝ υπάρχει race με το create.
+  - ΝΕΟ CLI: `ols-bridge convert-fpm <domain>` για υπάρχοντα fcgid domains.
+    Τρέχει `virtualmin modify-web --mode fpm` με guards (όχι ταυτόχρονο
+    modify-web.pl, όχι stale <domain>.lock), timeout 120s, και αν το
+    modify-web ξεκινήσει Apache σε primary mode καλεί switch-webserver.sh ols.
+  - ΠΡΟΣΟΧΗ/ΠΑΓΙΔΑ: το `add`/`sync` ΔΕΝ καλούν πλέον modify-web αυτόματα.
+    Δοκιμή με auto-conversion μέσα στο lifecycle προκάλεσε διπλό modify-web,
+    hung lock και apache-failover (Apache πήρε :80/:443, lsws σταμάτησε,
+    HTTPS έσπασε) — χρειάστηκε switch-webserver.sh ols. Γι' αυτό ο
+    διαχωρισμός: create => fpm από template, legacy => ρητό convert-fpm.
+  - Αν ένα domain μείνει fcgid, το add/sync δουλεύει με lsphp fallback και
+    τυπώνει WARNING με οδηγία για convert-fpm.
+  - Επαληθεύτηκε στο 10.0.0.16: create (fpm από birth) 200/200, create με
+    ρητό --mode fcgid 200/200 + convert-fpm -> php_mode=fpm 200/200,
+    delete -> καθαρό, bhome.shop 302/200 σε όλη τη διάρκεια.
+
+=====================================================================
+25. MODULE /litespeed + SERVER STATUS + FEATURE LABEL (2026-11-04)
+=====================================================================
+Το Webmin module μετονομάστηκε από `/openlitespeed` σε `/litespeed`
+(URL /litespeed/). Ο installer:
+  - αφαιρεί το παλιό /usr/share/webmin/openlitespeed + /etc/webmin/openlitespeed,
+  - εγκαθιστά /usr/share/webmin/litespeed (+ /etc/webmin/litespeed/config),
+  - μετονομάζει το lib σε litespeed-lib.pl.
+
+Service control:
+  - Το module (index.cgi/action.cgi) έχει Start / Stop / Restart buttons
+    που καλούν `ols-bridge service {start|stop|restart}`.
+  - `cmd_service`:
+      start   -> αν τρέχει apache2, switch-webserver.sh ols; αλλιώς systemctl start lsws
+      stop    -> systemctl stop lsws
+      restart -> όπως start (switch αν χρειάζεται) ή systemctl restart lsws
+    Clean stop ΔΕΝ ενεργοποιεί OnFailure/failover· τα sites που σερβίρει
+    μόνο ο OLS πέφτουν (όπως stop Apache). Start επαναφέρει και ελευθερώνει
+    τις πόρτες από Apache αν χρειάζεται.
+
+Virtualmin Server Status (όπως Apache/MariaDB):
+  - Προστέθηκαν στο virtual_feature.pl:
+      feature_startstop($typestatus) -> hashref {status,name,desc,restartdesc,
+          longdesc,links=>[{link=>'/litespeed/',desc=>'Manage ...',manage=>1}]}
+      feature_start_service($id) -> ols-bridge service start
+      feature_stop_service($id)  -> ols-bridge service stop
+  - Το `list_startstop_plugins()` βλέπει το plugin επειδή ορίζει
+    feature_startstop, άρα εμφανίζεται στο `virtualmin list-server-statuses`
+    και στα start/stop κουμπιά του Virtualmin home/dashboard.
+  - Επαληθεύτηκε: `virtualmin list-server-statuses` -> "virtualmin Up/Down
+    OpenLiteSpeed"· stop -> Down + bhome 000· start -> Up + 302/200·
+    restart -> Up + 302/200.
+
+Feature label:
+  - Το feature_label(edit=1) άλλαξε από "OpenLiteSpeed site" σε
+    "OpenLiteSpeed bypass" (το feature_name παραμένει "OpenLiteSpeed").
+
+ΣΗΜΕΙΩΣΗ: το Feature column στο list-server-statuses κόβεται στα 10 chars
+("virtualmin" από "virtualmin-ols") — είναι cosmetic του CLI format.
+

@@ -1,0 +1,471 @@
+#!/bin/bash
+# ols-bridge -- non-interactive control surface for the Virtualmin <-> OpenLiteSpeed bridge.
+#
+# This is the single entry point used by the /litespeed Webmin module and the
+# virtualmin-ols Virtualmin plugin. It wraps the same logic the original
+# install.sh used, but is idempotent, non-interactive and listener-name
+# agnostic (bhome.shop uses Bhome80/Bhome443, shared2 uses SharedHTTP/SharedHTTPS).
+#
+# Usage:
+#   ols-bridge list
+#   ols-bridge status [--json]
+#   ols-bridge add <domain> [--yes]
+#   ols-bridge sync <domain>
+#   ols-bridge convert-fpm <domain>
+#   ols-bridge remove <domain> [--yes]
+#   ols-bridge enable|disable <domain>
+#   ols-bridge validate [domain]
+#   ols-bridge switch {ols|apache}
+#   ols-bridge service {start|stop|restart|status}
+#   ols-bridge reconcile
+#   ols-bridge healthcheck
+#   ols-bridge mode {mirror|primary}
+set -u
+
+INSTALL_DIR="${INSTALL_DIR:-/opt/ols-bridge}"
+ENV_DIR="${ENV_DIR:-/etc/ols-bridge}"
+OLS_ROOT="${OLS_ROOT:-/usr/local/lsws}"
+OLS_CONF="$OLS_ROOT/conf/httpd_config.conf"
+VHCONF_DIR="$OLS_ROOT/conf/vhosts"
+MODE_FILE="$ENV_DIR/mode"
+APACHE_AVAIL=/etc/apache2/sites-available
+LOG=/var/log/ols-sync/bridge.log
+
+mkdir -p "$ENV_DIR" "$(dirname "$LOG")"
+log() { echo "$*"; }
+logfile() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" >> "$LOG"; }
+die() { echo "ERROR: $*" >&2; logfile "ERROR: $*"; exit 1; }
+need_root() { [ "$(id -u)" -eq 0 ] || die "must run as root"; }
+
+# ---------------------------------------------------------------- helpers
+vh_name_for() { echo "$1" | sed -E 's/\..*//; s/[^a-zA-Z0-9_]/_/g'; }
+
+vm_domain_file() {
+    local dom="$1" f
+    for f in /etc/webmin/virtual-server/domains/*; do
+        [ -f "$f" ] || continue
+        grep -qx "dom=$dom" "$f" && { echo "$f"; return 0; }
+    done
+    return 1
+}
+
+vm_field() { # domain field
+    local dom="$1" field="$2" f
+    f="$(vm_domain_file "$dom")" || return 1
+    grep -m1 "^${field}=" "$f" | cut -d= -f2-
+}
+
+apache_conf_for() {
+    local dom="$1"
+    if [ -f "$APACHE_AVAIL/$dom.conf" ]; then echo "$APACHE_AVAIL/$dom.conf"; return 0; fi
+    if [ -f "/etc/apache2/sites-enabled/$dom.conf" ]; then echo "/etc/apache2/sites-enabled/$dom.conf"; return 0; fi
+    return 1
+}
+
+docroot_for() {
+    local conf="$1" dom="$2" dr home
+    dr="$(grep -m1 -oP '^\s*DocumentRoot\s+\K\S+' "$conf" 2>/dev/null || true)"
+    if [ -n "$dr" ]; then echo "$dr"; return 0; fi
+    home="$(vm_field "$dom" home || true)"
+    [ -n "$home" ] && { echo "$home/public_html"; return 0; }
+    return 1
+}
+
+has_ssl() { grep -qP '^\s*SSLEngine\s+on' "$1" 2>/dev/null; }
+
+php_mode_of() { vm_field "$1" php_mode 2>/dev/null || true; }
+
+# Convert a Virtualmin domain to PHP-FPM mode so the translator gets a real
+# php-fpm socket (SetHandler proxy:unix:...). OLS is meant to consume fpm
+# pools; mod_fcgid domains only work via the server-level lsphp fallback and
+# lose their per-domain PHP version.
+# Returns 0 if the domain is (now) on fpm, 1 otherwise.
+# Find a listener name whose address binds :PORT with the given secure flag.
+find_listener_by_port() {
+    local port="$1" secure="$2" conf="${3:-$OLS_CONF}"
+    awk -v port=":$port" -v secure="$secure" '
+        /^listener[ \t]+[A-Za-z0-9_]+.*\{/ {
+            name=$2; sub(/\{.*/,"",name); inb=1; addr=""; sec=""; next
+        }
+        inb && $1=="address" { addr=$2 }
+        inb && $1=="secure"  { sec=$2 }
+        inb && /^}/ {
+            if (addr ~ (port "$") && sec==secure) { print name; exit }
+            inb=0; next
+        }
+    ' "$conf"
+}
+
+map_in_listener() { # listener vh domain conf -> 0 if present
+    local name="$1" vh="$2" dom="$3" conf="$4"
+    awk -v name="$name" -v vh="$vh" -v dom="$dom" '
+        $0 ~ ("^listener " name "\\{") { inb=1; next }
+        inb && $1=="map" && $2==vh && $3==dom { found=1 }
+        inb && /^}/ { inb=0 }
+        END { exit(found ? 0 : 1) }
+    ' "$conf"
+}
+
+add_map_to_listener() { # listener vh domain conf
+    local name="$1" vh="$2" dom="$3" conf="$4"
+    grep -q "^listener ${name}{" "$conf" || die "listener ${name} not found in ${conf}"
+    awk -v name="$name" -v vh="$vh" -v dom="$dom" '
+        BEGIN { inb=0; already=0 }
+        $0 ~ ("^listener " name "\\{") { inb=1; print; next }
+        inb && $1=="map" && $2==vh && $3==dom { already=1 }
+        inb && /^}/ {
+            if (!already) printf "    map                      %s %s\n", vh, dom
+            inb=0; print; next
+        }
+        { print }
+    ' "$conf" > "$conf.tmp" && mv "$conf.tmp" "$conf"
+}
+
+remove_maps_for_domain() { # vh dom conf  (removes from every listener)
+    local vh="$1" dom="$2" conf="$3"
+    awk -v vh="$vh" -v dom="$dom" '
+        ($1=="map" && $2==vh && $3==dom) { next }
+        { print }
+    ' "$conf" > "$conf.tmp" && mv "$conf.tmp" "$conf"
+}
+
+ensure_vhost_block() { # vh docroot
+    local vh="$1" docroot="$2" vhroot
+    grep -q "^virtualHost ${vh}{" "$OLS_CONF" && return 1
+    vhroot="$(dirname "$docroot")/"
+    {
+        echo ""
+        echo "virtualHost ${vh}{"
+        echo "    vhRoot                   ${vhroot}"
+        echo "    allowSymbolLink          1"
+        echo "    enableScript             1"
+        echo "    restrained               0"
+        echo "    configFile               conf/vhosts/${vh}/vhconf.conf"
+        echo "}"
+    } >> "$OLS_CONF"
+    return 0
+}
+
+remove_vhost_block() { # vh
+    local vh="$1"
+    awk -v vh="$vh" '
+        $0 ~ ("^virtualHost " vh "\\{") { skip=1; next }
+        skip && /^}/ { skip=0; next }
+        !skip { print }
+    ' "$OLS_CONF" > "$OLS_CONF.tmp" && mv "$OLS_CONF.tmp" "$OLS_CONF"
+}
+
+write_env() { # domain vh apache_conf htaccess docroot
+    cat > "$ENV_DIR/$2.env" <<EOF
+DOMAIN=$1
+VH_NAME=$2
+APACHE_CONF=$3
+HTACCESS=$4
+DOCROOT=$5
+PHP_MODE=$(php_mode_of "$1")
+EOF
+}
+
+get_mode() {
+    if [ -s "$MODE_FILE" ]; then cat "$MODE_FILE"; return; fi
+    if systemctl is-active --quiet lsws && ! systemctl is-active --quiet apache2; then
+        echo primary
+    else
+        echo mirror
+    fi
+}
+
+reload_lsws() {
+    if [ -x "$OLS_ROOT/bin/lswsctrl" ]; then
+        "$OLS_ROOT/bin/lswsctrl" restart >/dev/null 2>&1
+    else
+        systemctl restart lsws
+    fi
+}
+
+validate_config() {
+    if /usr/local/bin/ols-config-test.sh >/tmp/ols-config-test.out 2>&1; then
+        return 0
+    else
+        cat /tmp/ols-config-test.out >&2
+        return 1
+    fi
+}
+
+ensure_timers() {
+    systemctl enable --now ols-reconcile.timer ols-healthcheck.timer >/dev/null 2>&1 || true
+}
+
+# Resolve a domain to its full description. Sets globals.
+resolve_domain() {
+    local dom="$1"
+    [ -n "$dom" ] || die "domain required"
+    RES_DOMAIN="$dom"
+    RES_VH="$(vh_name_for "$dom")"
+    RES_APACHE="$(apache_conf_for "$dom" || true)"
+    [ -n "$RES_APACHE" ] || die "no Apache config found for $dom under $APACHE_AVAIL"
+    RES_DOCROOT="$(docroot_for "$RES_APACHE" "$dom" || true)"
+    [ -n "$RES_DOCROOT" ] || die "could not determine docroot for $dom"
+    RES_HTACCESS="$RES_DOCROOT/.htaccess"
+    RES_SSL=0; has_ssl "$RES_APACHE" && RES_SSL=1
+}
+
+# ---------------------------------------------------------------- commands
+cmd_list() {
+    local f vh dom
+    for f in "$ENV_DIR"/*.env; do
+        [ -f "$f" ] || continue
+        vh="$(basename "$f" .env)"
+        dom="$(grep -m1 '^DOMAIN=' "$f" | cut -d= -f2-)"
+        printf '%s\t%s\n' "$dom" "$vh"
+    done
+}
+
+cmd_status() {
+    local json=0; [ "${1:-}" = "--json" ] && json=1
+    local f vh dom http https mode sync
+    local first=1
+    mode="$(get_mode)"
+    [ "$json" = 1 ] && printf '{"mode":"%s","lsws":"%s","apache2":"%s","timers":{"reconcile":"%s","healthcheck":"%s"},"domains":[' \
+        "$mode" "$(systemctl is-active lsws 2>/dev/null)" "$(systemctl is-active apache2 2>/dev/null)" \
+        "$(systemctl is-active ols-reconcile.timer 2>/dev/null)" "$(systemctl is-active ols-healthcheck.timer 2>/dev/null)"
+    for f in "$ENV_DIR"/*.env; do
+        [ -f "$f" ] || continue
+        vh="$(basename "$f" .env)"
+        dom="$(grep -m1 '^DOMAIN=' "$f" | cut -d= -f2-)"
+        http="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $dom" http://127.0.0.1/ 2>/dev/null)"
+        https="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $dom" https://127.0.0.1/ 2>/dev/null)"
+        sync="$(systemctl is-active "ols-sync@${vh}.service" 2>/dev/null)"
+        if [ "$json" = 1 ]; then
+            [ "$first" = 1 ] || printf ','
+            first=0
+            printf '{"domain":"%s","vh":"%s","http":"%s","https":"%s","sync":"%s"}' "$dom" "$vh" "$http" "$https" "$sync"
+        else
+            printf '%-32s %-14s http=%-3s https=%-3s sync=%s\n' "$dom" "$vh" "$http" "$https" "$sync"
+        fi
+    done
+    if [ "$json" = 1 ]; then printf ']}\n'; else printf 'mode=%s lsws=%s apache2=%s\n' "$mode" "$(systemctl is-active lsws 2>/dev/null)" "$(systemctl is-active apache2 2>/dev/null)"; fi
+}
+
+cmd_sync() {
+    local dom="${1:-}"
+    need_root
+    resolve_domain "$dom"
+    [ "$(php_mode_of "$RES_DOMAIN")" = "fpm" ] || \
+        log "WARNING: $RES_DOMAIN is not php-fpm -- OLS will use server-level lsphp; run 'ols-bridge convert-fpm $RES_DOMAIN' for per-domain PHP"
+    log ">> syncing $RES_DOMAIN ($RES_VH)"
+    local changed=0
+    local vhconf="$VHCONF_DIR/$RES_VH/vhconf.conf"
+    local before="" after=""
+    [ -f "$vhconf" ] && before="$(md5sum "$vhconf" | cut -d' ' -f1)"
+    ensure_vhost_block "$RES_VH" "$RES_DOCROOT" && changed=1
+    [ -f "$RES_HTACCESS" ] || : > "$RES_HTACCESS"
+
+    perl "$INSTALL_DIR/translate.pl" --domain "$RES_DOMAIN" --vh-name "$RES_VH" \
+        --apache-conf "$RES_APACHE" --htaccess "$RES_HTACCESS" || die "translate failed for $RES_DOMAIN"
+    [ -f "$vhconf" ] && after="$(md5sum "$vhconf" | cut -d' ' -f1)"
+    [ "$before" != "$after" ] && changed=1
+
+    local l80 l443
+    l80="$(find_listener_by_port 80 0)"
+    if [ -n "$l80" ]; then
+        if ! map_in_listener "$l80" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; then
+            add_map_to_listener "$l80" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; changed=1
+        fi
+    else
+        log "WARNING: no listener on *:80 found -- run 'ols-bridge add' first"
+    fi
+    if [ "$RES_SSL" = 1 ]; then
+        l443="$(find_listener_by_port 443 1)"
+        if [ -n "$l443" ]; then
+            if ! map_in_listener "$l443" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; then
+                add_map_to_listener "$l443" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; changed=1
+            fi
+        fi
+    fi
+
+    write_env "$RES_DOMAIN" "$RES_VH" "$RES_APACHE" "$RES_HTACCESS" "$RES_DOCROOT"
+    validate_config || die "OLS config test failed -- refusing to restart"
+    if [ "$changed" = 1 ]; then reload_lsws; fi
+    systemctl enable --now "ols-sync@${RES_VH}.service" >/dev/null 2>&1 || true
+    ensure_timers
+    logfile "synced $RES_DOMAIN ($RES_VH)"
+    log "OK: $RES_DOMAIN synced"
+}
+
+cmd_add() {
+    local dom="" yes=0
+    while [ $# -gt 0 ]; do case "$1" in
+        --yes|-y) yes=1;;
+        --no-fpm) ;; # kept for backwards compatibility; fpm is no longer forced
+        *) dom="$1";;
+    esac; shift; done
+    need_root
+    resolve_domain "$dom"
+    [ "$(php_mode_of "$RES_DOMAIN")" = "fpm" ] || \
+        log "WARNING: $RES_DOMAIN is not php-fpm -- using lsphp fallback; run 'ols-bridge convert-fpm $RES_DOMAIN' for per-domain PHP"
+    log "Domain:  $RES_DOMAIN"
+    log "vh:      $RES_VH"
+    log "Apache:  $RES_APACHE"
+    log "Docroot: $RES_DOCROOT"
+    log "SSL:     $RES_SSL"
+    log "PHP:     $(php_mode_of "$RES_DOMAIN")"
+    if [ "$yes" != 1 ]; then
+        read -r -p "Continue? [y/N] " a; [ "$a" = y ] || [ "$a" = Y ] || die "aborted"
+    fi
+    [ -f "$RES_HTACCESS" ] || : > "$RES_HTACCESS"
+    write_env "$RES_DOMAIN" "$RES_VH" "$RES_APACHE" "$RES_HTACCESS" "$RES_DOCROOT"
+    cmd_sync "$RES_DOMAIN"
+}
+
+# Convert a Virtualmin domain to PHP-FPM. Run this OUTSIDE of create-domain /
+# Webmin request handling: modify-web.pl takes the domain lock and may start
+# Apache, so we guard against concurrency and restore OLS if failover flipped.
+cmd_convert_fpm() {
+    local dom="${1:-}"
+    need_root
+    resolve_domain "$dom"
+    if [ "$(php_mode_of "$RES_DOMAIN")" = "fpm" ]; then
+        log "$RES_DOMAIN is already php-fpm"
+        return 0
+    fi
+    if pgrep -f 'modify-web\.pl' >/dev/null 2>&1; then
+        die "another modify-web.pl is running -- retry when it finishes"
+    fi
+    local df lock
+    df="$(vm_domain_file "$RES_DOMAIN")" || die "cannot find domain file for $RES_DOMAIN"
+    lock="$df.lock"
+    [ -e "$lock" ] && die "domain lock exists ($lock) -- remove it only if no Webmin process is running"
+    log ">> converting $RES_DOMAIN -> php-fpm"
+    if ! timeout 120 virtualmin modify-web --domain "$RES_DOMAIN" --mode fpm; then
+        die "modify-web failed or timed out for $RES_DOMAIN"
+    fi
+    local m; m="$(php_mode_of "$RES_DOMAIN")"
+    [ "$m" = "fpm" ] || die "conversion did not persist (php_mode=${m:-unknown})"
+    logfile "converted $RES_DOMAIN to php-fpm"
+    if [ "$(get_mode)" = "primary" ] && systemctl is-active --quiet apache2; then
+        log "WARNING: Apache started during conversion -- switching back to OLS"
+        /usr/local/bin/switch-webserver.sh ols || true
+    fi
+    cmd_sync "$RES_DOMAIN"
+}
+
+cmd_remove() {
+    local dom="${1:-}" yes=0; shift || true
+    [ "${1:-}" = "--yes" ] && yes=1
+    need_root
+    [ -n "$dom" ] || die "domain required"
+    local vh; vh="$(vh_name_for "$dom")"
+    if [ "$yes" != 1 ]; then
+        read -r -p "Remove OLS vhost for $dom (Apache untouched)? [y/N] " a; [ "$a" = y ] || [ "$a" = Y ] || die "aborted"
+    fi
+    systemctl disable --now "ols-sync@${vh}.service" >/dev/null 2>&1 || true
+    remove_maps_for_domain "$vh" "$dom" "$OLS_CONF"
+    remove_vhost_block "$vh"
+    if [ -d "$VHCONF_DIR/$vh" ]; then
+        local bak="/root/ols-vhconf-${vh}.bak.$(date +%s).tar.gz"
+        tar -czf "$bak" -C "$VHCONF_DIR" "$vh" && rm -rf "$VHCONF_DIR/$vh"
+        log "backed up vhconf to $bak"
+    fi
+    [ -f "$ENV_DIR/$vh.env" ] && mv "$ENV_DIR/$vh.env" "$ENV_DIR/$vh.env.removed.$(date +%s)"
+    validate_config && reload_lsws
+    logfile "removed $dom ($vh)"
+    log "OK: $dom removed from OLS"
+}
+
+cmd_toggle() { # enable|disable
+    local action="$1" dom="${2:-}"
+    need_root
+    [ -n "$dom" ] || die "domain required"
+    local vh; vh="$(vh_name_for "$dom")"
+    local conf="$ENV_DIR/$vh.env"
+    [ -f "$conf" ] || die "no env for $dom -- add it first"
+    local apache htaccess docroot
+    # shellcheck source=/dev/null
+    . "$conf"
+    if [ "$action" = disable ]; then
+        remove_maps_for_domain "$vh" "$DOMAIN" "$OLS_CONF"
+        log "disabled OLS mapping for $DOMAIN"
+    else
+        local l80; l80="$(find_listener_by_port 80 0)"
+        [ -n "$l80" ] && add_map_to_listener "$l80" "$vh" "$DOMAIN" "$OLS_CONF"
+        log "enabled OLS mapping for $DOMAIN"
+    fi
+    validate_config && reload_lsws
+}
+
+cmd_validate() {
+    local dom="${1:-}"
+    if [ -n "$dom" ]; then resolve_domain "$dom"; perl "$INSTALL_DIR/translate.pl" --domain "$RES_DOMAIN" --vh-name "$RES_VH" --apache-conf "$RES_APACHE" --htaccess "$RES_HTACCESS" --dry-run >/dev/null || die "translate dry-run failed"; fi
+    validate_config && log "OK: OLS config valid"
+}
+
+cmd_switch() { need_root; /usr/local/bin/switch-webserver.sh "${1:-}" || die "switch failed"; }
+
+# Start/stop/restart just the OLS service. Starting (or restarting while
+# Apache owns the ports) goes through switch-webserver.sh so the ports are
+# actually released first.
+cmd_service() {
+    local act="${1:-status}"
+    need_root
+    case "$act" in
+        status) systemctl is-active lsws;;
+        start)
+            if systemctl is-active --quiet apache2; then
+                /usr/local/bin/switch-webserver.sh ols || die "failed to switch to OLS"
+            else
+                systemctl start lsws || die "failed to start lsws"
+            fi
+            systemctl is-active --quiet lsws || die "lsws is not active after start"
+            log "OpenLiteSpeed started"
+            ;;
+        stop)
+            systemctl stop lsws || die "failed to stop lsws"
+            log "OpenLiteSpeed stopped"
+            ;;
+        restart)
+            if systemctl is-active --quiet apache2; then
+                /usr/local/bin/switch-webserver.sh ols || die "failed to switch to OLS"
+            else
+                systemctl restart lsws || die "failed to restart lsws"
+            fi
+            systemctl is-active --quiet lsws || die "lsws is not active after restart"
+            log "OpenLiteSpeed restarted"
+            ;;
+        *) die "service action must be start|stop|restart|status";;
+    esac
+}
+cmd_reconcile() { /usr/local/bin/ols-reconcile.sh; log "reconcile done"; }
+cmd_healthcheck() { /usr/local/bin/ols-healthcheck.sh; log "healthcheck done"; }
+
+cmd_mode() {
+    local m="${1:-}"
+    need_root
+    case "$m" in
+        mirror|primary) echo "$m" > "$MODE_FILE"; log "mode set to $m";;
+        "") get_mode;;
+        *) die "mode must be mirror or primary";;
+    esac
+}
+
+usage() { sed -n '2,/^set -u/p' "$0" | sed -e '$d' -e 's/^# \{0,1\}//'; }
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+    list) cmd_list "$@";;
+    status) cmd_status "$@";;
+    add) cmd_add "$@";;
+    sync) cmd_sync "$@";;
+    convert-fpm|fpm) cmd_convert_fpm "$@";;
+    remove|rm) cmd_remove "$@";;
+    enable) cmd_toggle enable "$@";;
+    disable) cmd_toggle disable "$@";;
+    validate) cmd_validate "$@";;
+    switch) cmd_switch "$@";;
+    service) cmd_service "$@";;
+    reconcile) cmd_reconcile "$@";;
+    healthcheck) cmd_healthcheck "$@";;
+    mode) cmd_mode "$@";;
+    ""|-h|--help|help) usage;;
+    *) die "unknown command: $cmd (try --help)";;
+esac

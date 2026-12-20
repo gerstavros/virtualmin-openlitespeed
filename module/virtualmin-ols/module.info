@@ -1,0 +1,5 @@
+desc=Virtualmin OpenLiteSpeed Bridge
+hidden=1
+depends=virtual-server/8.0.0
+version=0.1.0
+plugin_feature=1

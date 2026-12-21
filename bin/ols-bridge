@@ -80,8 +80,11 @@ php_mode_of() { vm_field "$1" php_mode 2>/dev/null || true; }
 # pools; mod_fcgid domains only work via the server-level lsphp fallback and
 # lose their per-domain PHP version.
 # Returns 0 if the domain is (now) on fpm, 1 otherwise.
-# Find a listener name whose address binds :PORT with the given secure flag.
-find_listener_by_port() {
+# Find every listener name whose address binds :PORT with the given secure
+# flag. A port can be served by multiple listeners (e.g. *:80 for IPv4 and
+# [::]:80 for IPv6), and every one of them needs the vhost map -- so this
+# lists all matches, not just the first.
+find_listeners_by_port() {
     local port="$1" secure="$2" conf="${3:-$OLS_CONF}"
     awk -v port=":$port" -v secure="$secure" '
         /^listener[ \t]+[A-Za-z0-9_]+.*\{/ {
@@ -90,7 +93,7 @@ find_listener_by_port() {
         inb && $1=="address" { addr=$2 }
         inb && $1=="secure"  { sec=$2 }
         inb && /^}/ {
-            if (addr ~ (port "$") && sec==secure) { print name; exit }
+            if (addr ~ (port "$") && sec==secure) { print name }
             inb=0; next
         }
     ' "$conf"
@@ -266,22 +269,20 @@ cmd_sync() {
     [ -f "$vhconf" ] && after="$(md5sum "$vhconf" | cut -d' ' -f1)"
     [ "$before" != "$after" ] && changed=1
 
-    local l80 l443
-    l80="$(find_listener_by_port 80 0)"
-    if [ -n "$l80" ]; then
+    local l80 l443 any80=0
+    for l80 in $(find_listeners_by_port 80 0); do
+        any80=1
         if ! map_in_listener "$l80" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; then
             add_map_to_listener "$l80" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; changed=1
         fi
-    else
-        log "WARNING: no listener on *:80 found -- run 'ols-bridge add' first"
-    fi
+    done
+    [ "$any80" = 1 ] || log "WARNING: no listener on *:80 found -- run 'ols-bridge add' first"
     if [ "$RES_SSL" = 1 ]; then
-        l443="$(find_listener_by_port 443 1)"
-        if [ -n "$l443" ]; then
+        for l443 in $(find_listeners_by_port 443 1); do
             if ! map_in_listener "$l443" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; then
                 add_map_to_listener "$l443" "$RES_VH" "$RES_DOMAIN" "$OLS_CONF"; changed=1
             fi
-        fi
+        done
     fi
 
     write_env "$RES_DOMAIN" "$RES_VH" "$RES_APACHE" "$RES_HTACCESS" "$RES_DOCROOT"
@@ -387,8 +388,10 @@ cmd_toggle() { # enable|disable
         remove_maps_for_domain "$vh" "$DOMAIN" "$OLS_CONF"
         log "disabled OLS mapping for $DOMAIN"
     else
-        local l80; l80="$(find_listener_by_port 80 0)"
-        [ -n "$l80" ] && add_map_to_listener "$l80" "$vh" "$DOMAIN" "$OLS_CONF"
+        local l80
+        for l80 in $(find_listeners_by_port 80 0); do
+            add_map_to_listener "$l80" "$vh" "$DOMAIN" "$OLS_CONF"
+        done
         log "enabled OLS mapping for $DOMAIN"
     fi
     validate_config && reload_lsws

@@ -35,6 +35,8 @@ sub vhconf {
     # entirely, since nothing can ever reach it anyway.
     return _suspended_vhconf($d, $extra_headers) if $d->{suspended_target};
 
+    die "No php_socket parsed\n" unless $d->{php_socket};
+
     my ($apex, @aliases) = @{ $d->{server_names} };
     my $extproc_name = "fcgi_$vh_name";
 
@@ -144,12 +146,6 @@ sub vhconf {
         push @out, "";
     }
 
-    # PHP is optional. php-fpm-style Virtualmin domains expose the socket in
-    # a <FilesMatch> SetHandler and get a dedicated extprocessor here.
-    # mod_fcgid domains (the default template on some hosts) have no socket;
-    # they fall back to OLS's server-level `scriptHandler` (e.g. lsphp), so
-    # only the extprocessor block is skipped.
-    if ($d->{php_socket}) {
     push @out, "extprocessor $extproc_name {";
     push @out, "  type                    fcgi";
     push @out, "  address                 uds://$d->{php_socket}";
@@ -170,6 +166,22 @@ sub vhconf {
     # be found (should not normally happen).
     my $max_children = $d->{php_max_children} || 20;
     push @out, "  maxConns                $max_children";
+    # FastCGI connections must NOT be persistent. Each OLS httpd worker
+    # (8 with the default httpdWorkers) keeps up to maxConns idle FastCGI
+    # connections open, and every open connection pins a php-fpm child
+    # (even while idle, the child stays attached to that FastCGI socket
+    # instead of returning to the idle pool). With 8 workers x maxConns
+    # (== pm.max_children) slots, a handful of workers quickly park all of
+    # the pool's children; a dynamic request landing on a worker without a
+    # free connection then waits until OLS' initTimeout (60s) and dies as
+    # "ExtConn timed out while processing" / HTTP 500 / 503, while cached
+    # and static requests on the same worker still succeed. Confirmed
+    # 2026-12-21 on approdo.gr (WordPress Site Editor POSTs timing out at
+    # 60s) and earlier as a one-off on svourakiababy. persistConn 0 makes
+    # OLS open a connection per request so FPM children are released back
+    # to the pool. Keep this unconditional -- per-site exemptions are what
+    # let the bug come back on every other vhost.
+    push @out, "  persistConn             0";
     push @out, "  initTimeout             60";
     push @out, "  retryTimeout            0";
     push @out, "  respBuffer              0";
@@ -181,12 +193,6 @@ sub vhconf {
     push @out, "  add                     fcgi:$extproc_name php";
     push @out, "}";
     push @out, "";
-    }
-    else {
-        push @out, "# PHP: no php-fpm socket in the Apache config (mod_fcgid mode);";
-        push @out, "# using the server-level lsphp scriptHandler instead.";
-        push @out, "";
-    }
 
     if ($d->{error_log}) {
         push @out, "errorlog $d->{error_log} {";

@@ -1,0 +1,12 @@
+[Unit]
+Description=OpenLiteSpeed live config sync for domain %i (inotify watcher)
+After=network.target lsws.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/ols-sync-watch.sh %i
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

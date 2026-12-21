@@ -1,0 +1,6 @@
+[Unit]
+Description=Reconcile OLS back to primary if something external started apache2
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ols-reconcile.sh

@@ -1,0 +1,8 @@
+[Unit]
+Description=Fallback to Apache when OpenLiteSpeed (lsws) fails
+# Intentionally NOT After=/Requires=lsws.service -- this unit is invoked
+# via lsws.service's own OnFailure=, not started independently.
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/apache-failover.sh

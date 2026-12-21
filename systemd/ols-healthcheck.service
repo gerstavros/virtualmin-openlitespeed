@@ -1,0 +1,6 @@
+[Unit]
+Description=OpenLiteSpeed wedged-process healthcheck (all domains under /etc/ols-bridge/*.env)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/ols-healthcheck.sh
